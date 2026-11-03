@@ -10,22 +10,62 @@ const CONFIG = {
   SCHOOL_NAME: "Escola Amadeus",
 };
 
-const supabase = {
-  headers: {
-    apikey: CONFIG.SUPABASE_ANON_KEY,
-    Authorization: `Bearer ${CONFIG.SUPABASE_ANON_KEY}`,
-    "Content-Type": "application/json",
-    Prefer: "return=representation",
+// Login próprio do CC (Supabase Auth). Só quem está na tabela cc_users enxerga a folha (RLS no banco).
+const SESSION_KEY = "cc_session_v1";
+const auth = {
+  session: (() => { try { return JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch { return null; } })(),
+  save(data) {
+    this.session = data && { access_token: data.access_token, refresh_token: data.refresh_token, expires_at: data.expires_at || Math.floor(Date.now() / 1000) + (data.expires_in || 3600), email: data.user?.email || this.session?.email };
+    try { this.session ? localStorage.setItem(SESSION_KEY, JSON.stringify(this.session)) : localStorage.removeItem(SESSION_KEY); } catch { /* sem localStorage */ }
   },
+  async token(grant, body) {
+    const res = await fetch(`${CONFIG.SUPABASE_URL}/auth/v1/token?grant_type=${grant}`, {
+      method: "POST", headers: { apikey: CONFIG.SUPABASE_ANON_KEY, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error_description || data.msg || "Falha no login");
+    this.save(data);
+  },
+  signIn(email, password) { return this.token("password", { email, password }); },
+  // Renova o token se faltar menos de 1 minuto; se não der, desloga.
+  async fresh() {
+    if (!this.session) return null;
+    if (this.session.expires_at - 60 > Date.now() / 1000) return this.session.access_token;
+    try { await this.token("refresh_token", { refresh_token: this.session.refresh_token }); return this.session.access_token; }
+    catch { this.signOut(); return null; }
+  },
+  signOut() {
+    const t = this.session?.access_token;
+    this.save(null);
+    if (t) fetch(`${CONFIG.SUPABASE_URL}/auth/v1/logout`, { method: "POST", headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: `Bearer ${t}` } }).catch(() => {});
+    window.dispatchEvent(new Event("cc-logout"));
+  },
+  // Confere no banco se este login é do CC (função is_cc_user, ver supabase/seguranca-login.sql).
+  async isCcUser() {
+    const t = await this.fresh();
+    const res = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/rpc/is_cc_user`, {
+      method: "POST", headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: `Bearer ${t}`, "Content-Type": "application/json" }, body: "{}",
+    });
+    return res.ok && (await res.json()) === true;
+  },
+};
+
+const supabase = {
+  get headers() {
+    const t = auth.session?.access_token || CONFIG.SUPABASE_ANON_KEY;
+    return { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: `Bearer ${t}`, "Content-Type": "application/json", Prefer: "return=representation" };
+  },
+  async h() { await auth.fresh(); return this.headers; },
   async select(table, filters = "", order = "") {
     const params = [filters, order && `order=${order}`].filter(Boolean).join("&");
     const url = `${CONFIG.SUPABASE_URL}/rest/v1/${table}${params ? `?${params}` : ""}`;
-    const res = await fetch(url, { headers: this.headers });
-    if (!res.ok) throw new Error(`Supabase select error: ${res.statusText}`);
+    const res = await fetch(url, { headers: await this.h() });
+    if (!res.ok) await this.fail(res, `select em ${table}`);
     return res.json();
   },
   // Em HTTP/2 o statusText vem vazio — o motivo real está no corpo da resposta.
   async fail(res, action) {
+    if (res.status === 401) auth.signOut(); // sessão vencida: volta para a tela de login
     const body = await res.text().catch(() => "");
     let msg = body;
     try { msg = JSON.parse(body).message || body; } catch { /* corpo não é JSON */ }
@@ -33,28 +73,28 @@ const supabase = {
   },
   async insert(table, data) {
     const res = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/${table}`, {
-      method: "POST", headers: this.headers, body: JSON.stringify(data),
+      method: "POST", headers: await this.h(), body: JSON.stringify(data),
     });
     if (!res.ok) await this.fail(res, `insert em ${table}`);
     return res.json();
   },
   async update(table, id, data) {
     const res = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/${table}?id=eq.${id}`, {
-      method: "PATCH", headers: this.headers, body: JSON.stringify(data),
+      method: "PATCH", headers: await this.h(), body: JSON.stringify(data),
     });
     if (!res.ok) await this.fail(res, `update em ${table}`);
     return res.json();
   },
   async delete(table, id) {
     const res = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/${table}?id=eq.${id}`, {
-      method: "DELETE", headers: this.headers,
+      method: "DELETE", headers: await this.h(),
     });
     if (!res.ok) await this.fail(res, `delete em ${table}`);
     return true;
   },
   async deleteWhere(table, filters) {
     const res = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/${table}?${filters}`, {
-      method: "DELETE", headers: this.headers,
+      method: "DELETE", headers: await this.h(),
     });
     if (!res.ok) await this.fail(res, `delete em ${table}`);
     return true;
@@ -259,7 +299,63 @@ const PdfPageViewer = ({ pdfUrl }) => {
 // ============================================================
 // Main App
 // ============================================================
-export default function PayrollApp() {
+const LoginScreen = ({ onLogin }) => {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true); setMsg("");
+    try {
+      await auth.signIn(email.trim(), password);
+      if (!(await auth.isCcUser())) { auth.signOut(); setMsg("Este login não tem acesso ao Contracheque."); return; }
+      onLogin();
+    } catch {
+      setMsg("E-mail ou senha incorretos.");
+    } finally { setBusy(false); }
+  };
+  const field = { width: "100%", padding: "10px 12px", border: "1px solid #d1d5db", borderRadius: 8, fontSize: 15, boxSizing: "border-box" };
+  return (
+    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "#f3f4f6", padding: 16 }}>
+      <form onSubmit={submit} style={{ background: "#fff", padding: 32, borderRadius: 12, boxShadow: "0 4px 20px rgba(0,0,0,.08)", width: "100%", maxWidth: 360, display: "flex", flexDirection: "column", gap: 14 }}>
+        <div>
+          <div style={{ fontSize: 20, fontWeight: 700 }}>Contracheque</div>
+          <div style={{ fontSize: 13, color: "#6b7280" }}>{CONFIG.SCHOOL_NAME} · acesso restrito</div>
+        </div>
+        <input type="email" placeholder="E-mail" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required style={field} />
+        <input type="password" placeholder="Senha" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required style={field} />
+        {msg && <div style={{ color: "#b91c1c", fontSize: 13 }}>{msg}</div>}
+        <button type="submit" disabled={busy} style={{ padding: "11px", background: "#1f2937", color: "#fff", border: "none", borderRadius: 8, fontSize: 15, fontWeight: 600, cursor: busy ? "wait" : "pointer" }}>
+          {busy ? "Entrando..." : "Entrar"}
+        </button>
+      </form>
+    </div>
+  );
+};
+
+// Porta de entrada: sem login do CC, nada da folha é carregado.
+export default function App() {
+  const [state, setState] = useState(auth.session ? "checking" : "out");
+  useEffect(() => {
+    if (state === "checking") auth.isCcUser().then((ok) => { if (!ok) auth.signOut(); setState(ok ? "in" : "out"); }).catch(() => setState("out"));
+    const out = () => setState("out");
+    window.addEventListener("cc-logout", out);
+    return () => window.removeEventListener("cc-logout", out);
+  }, [state]);
+  if (state === "checking") return <div style={{ padding: 40, textAlign: "center", color: "#6b7280" }}>Carregando...</div>;
+  if (state === "out") return <LoginScreen onLogin={() => setState("in")} />;
+  return (
+    <>
+      <button onClick={() => auth.signOut()} style={{ position: "fixed", top: 10, right: 12, zIndex: 1000, padding: "6px 12px", fontSize: 13, background: "#fff", border: "1px solid #d1d5db", borderRadius: 6, cursor: "pointer" }}>
+        Sair{auth.session?.email ? ` (${auth.session.email})` : ""}
+      </button>
+      <PayrollApp />
+    </>
+  );
+}
+
+function PayrollApp() {
   const [activeTab, setActiveTab] = useState("contracheques");
   const [collaborators, setCollaborators] = useState([]);
   const [periods, setPeriods] = useState([]);
@@ -523,7 +619,7 @@ export default function PayrollApp() {
       const storagePath = `paychecks/${ano}/${String(mes).padStart(2, "0")}_${Date.now()}.pdf`;
       const up = await fetch(`${CONFIG.SUPABASE_URL}/storage/v1/object/${storagePath}`, {
         method: "PUT",
-        headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: `Bearer ${CONFIG.SUPABASE_ANON_KEY}`, "Content-Type": "application/pdf", "x-upsert": "true" },
+        headers: { ...(await supabase.h()), "Content-Type": "application/pdf", "x-upsert": "true" },
         body: file,
       });
       if (!up.ok) throw new Error("Falha ao enviar o PDF para o armazenamento");
