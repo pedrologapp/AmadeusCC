@@ -52,7 +52,8 @@ create policy "CC le PDF" on storage.objects for select to authenticated
   using (bucket_id = 'paychecks' and public.is_cc_user());
 
 -- 4) Liberar o login da mãe (criar antes o usuário em Authentication > Users, com senha própria):
--- insert into public.cc_users (user_id) select id from auth.users where email = 'EMAIL-DELA-AQUI';
+insert into public.cc_users (user_id) select id from auth.users where email = 'pedrolog.app.cc@gmail.com'
+on conflict do nothing;
 
 -- Conferência: deve listar só "So o CC" em cada tabela
 -- select tablename, policyname, roles from pg_policies where tablename in
