@@ -602,6 +602,84 @@ function PayrollApp() {
   // ============================================================
   // Contracheques Actions
   // ============================================================
+  // Lê um PDF de contracheques do contador: sobe para o Storage e a IA extrai
+  // cada colaborador (com as páginas dele). Usado no PDF do mês e nos PDFs do 13º.
+  const readPayrollPdf = async (file, storagePath) => {
+    // 1) Conta as páginas do PDF (no navegador)
+    setUploadProgress("Lendo o arquivo...");
+    const numPages = await getPdfPageCount(await file.arrayBuffer());
+
+    // 2) Envia o PDF para o armazenamento (Supabase Storage)
+    setUploadProgress("Enviando o PDF...");
+    const up = await fetch(`${CONFIG.SUPABASE_URL}/storage/v1/object/${storagePath}`, {
+      method: "PUT",
+      headers: { ...(await supabase.h()), "Content-Type": "application/pdf", "x-upsert": "true" },
+      body: file,
+    });
+    if (!up.ok) throw new Error("Falha ao enviar o PDF para o armazenamento");
+    const pdfUrl = `${CONFIG.SUPABASE_URL}/storage/v1/object/public/${storagePath}`;
+
+    // 3) Lê o PDF em lotes de páginas, chamando nossa função no Vercel.
+    // A IA às vezes falha de forma passageira (sobrecarga/timeout), então cada
+    // lote tem 3 tentativas antes de desistir. Erros de plataforma podem vir
+    // como objeto — sempre convertemos para texto legível.
+    // Lote pequeno: o proxy (Cloudflare) encerra respostas que passam de ~100s,
+    // e 6 páginas de uma vez estouravam esse tempo.
+    const BATCH = 3;
+    const TENTATIVAS = 3;
+    const all = [];
+    for (let start = 1; start <= numPages; start += BATCH) {
+      const batchPages = [];
+      for (let p = start; p < start + BATCH && p <= numPages; p++) batchPages.push(p);
+      const fim = batchPages[batchPages.length - 1];
+      let data = null; let lastErr = null;
+      for (let tent = 1; tent <= TENTATIVAS; tent++) {
+        setUploadProgress(`A IA está lendo as páginas ${start}–${fim} de ${numPages}...${tent > 1 ? ` (tentativa ${tent})` : ""}`);
+        try {
+          const r = await fetch(`${CONFIG.API_BASE}/api/extract-payroll`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pdf_url: pdfUrl, pages: batchPages, origin: CONFIG.API_BASE }),
+          });
+          const raw = await r.text();
+          let d = {};
+          try { d = JSON.parse(raw); }
+          catch {
+            // Página de erro do Cloudflare/Vercel (HTML) = servidor demorou demais
+            const ehHtml = /^\s*<(!doctype|html)/i.test(raw);
+            d = { error: ehHtml ? `O servidor demorou demais para responder (HTTP ${r.status})` : raw.slice(0, 200) };
+          }
+          if (!r.ok) {
+            const e = d.error;
+            throw new Error(typeof e === "string" && e ? e : e ? JSON.stringify(e).slice(0, 200) : `HTTP ${r.status}`);
+          }
+          data = d; lastErr = null; break;
+        } catch (err) {
+          lastErr = err;
+          if (tent < TENTATIVAS) await new Promise((ok) => setTimeout(ok, 2500 * tent));
+        }
+      }
+      if (lastErr) throw new Error(`Páginas ${start}–${fim}: ${lastErr.message}`);
+      if (Array.isArray(data.employees)) all.push(...data.employees);
+    }
+
+    // 4) Junta quem aparece em mais de um lote (por código/CPF/nome)
+    setUploadProgress("Organizando os contracheques...");
+    const byKey = {};
+    for (const emp of all) {
+      const key = (emp.employee_code || emp.cpf || emp.employee_name || "").toString().trim();
+      if (!key) { byKey[`x${Object.keys(byKey).length}`] = { ...emp, pages: [...(emp.pages || [])] }; continue; }
+      if (!byKey[key]) { byKey[key] = { ...emp, pages: [...(emp.pages || [])] }; }
+      else {
+        const ex = byKey[key];
+        const pages = [...new Set([...(ex.pages || []), ...(emp.pages || [])])].sort((a, b) => a - b);
+        if ((emp.net_salary || 0) > (ex.net_salary || 0) || ((emp.details || []).length > (ex.details || []).length)) byKey[key] = { ...emp, pages };
+        else ex.pages = pages;
+      }
+    }
+    const merged = Object.values(byKey);
+    return { numPages, merged };
+  };
+
   const handlePdfUpload = async (e) => {
     const file = e.target.files?.[0];
     if (e.target) e.target.value = "";
@@ -610,85 +688,16 @@ function PayrollApp() {
     setUploading(true); setError(null); setDuplicateWarnings([]); setImportNote("");
     const mes = refMonth, ano = refYear;
     try {
-      // 1) Conta as páginas do PDF (no navegador)
-      setUploadProgress("Lendo o arquivo...");
-      const numPages = await getPdfPageCount(await file.arrayBuffer());
-
-      // 2) Envia o PDF para o armazenamento (Supabase Storage)
-      setUploadProgress("Enviando o PDF...");
       const storagePath = `paychecks/${ano}/${String(mes).padStart(2, "0")}_${Date.now()}.pdf`;
-      const up = await fetch(`${CONFIG.SUPABASE_URL}/storage/v1/object/${storagePath}`, {
-        method: "PUT",
-        headers: { ...(await supabase.h()), "Content-Type": "application/pdf", "x-upsert": "true" },
-        body: file,
-      });
-      if (!up.ok) throw new Error("Falha ao enviar o PDF para o armazenamento");
-      const pdfUrl = `${CONFIG.SUPABASE_URL}/storage/v1/object/public/${storagePath}`;
+      const { numPages, merged } = await readPayrollPdf(file, storagePath);
 
-      // 3) Cria (ou reaproveita) o período do mês
+      // Cria (ou reaproveita) o período do mês
       let period = (await supabase.select("payroll_periods", `reference_month=eq.${mes}&reference_year=eq.${ano}`, "created_at.desc"))[0];
       if (period) { await supabase.update("payroll_periods", period.id, { status: "processing" }); }
       else { period = (await supabase.insert("payroll_periods", { reference_month: mes, reference_year: ano, status: "processing" }))[0]; }
       const periodId = period.id;
 
-      // 4) Lê o PDF em lotes de páginas, chamando nossa função no Vercel.
-      // A IA às vezes falha de forma passageira (sobrecarga/timeout), então cada
-      // lote tem 3 tentativas antes de desistir. Erros de plataforma podem vir
-      // como objeto — sempre convertemos para texto legível.
-      // Lote pequeno: o proxy (Cloudflare) encerra respostas que passam de ~100s,
-      // e 6 páginas de uma vez estouravam esse tempo.
-      const BATCH = 3;
-      const TENTATIVAS = 3;
-      const all = [];
-      for (let start = 1; start <= numPages; start += BATCH) {
-        const batchPages = [];
-        for (let p = start; p < start + BATCH && p <= numPages; p++) batchPages.push(p);
-        const fim = batchPages[batchPages.length - 1];
-        let data = null; let lastErr = null;
-        for (let tent = 1; tent <= TENTATIVAS; tent++) {
-          setUploadProgress(`A IA está lendo as páginas ${start}–${fim} de ${numPages}...${tent > 1 ? ` (tentativa ${tent})` : ""}`);
-          try {
-            const r = await fetch(`${CONFIG.API_BASE}/api/extract-payroll`, {
-              method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ pdf_url: pdfUrl, pages: batchPages, origin: CONFIG.API_BASE }),
-            });
-            const raw = await r.text();
-            let d = {};
-            try { d = JSON.parse(raw); }
-            catch {
-              // Página de erro do Cloudflare/Vercel (HTML) = servidor demorou demais
-              const ehHtml = /^\s*<(!doctype|html)/i.test(raw);
-              d = { error: ehHtml ? `O servidor demorou demais para responder (HTTP ${r.status})` : raw.slice(0, 200) };
-            }
-            if (!r.ok) {
-              const e = d.error;
-              throw new Error(typeof e === "string" && e ? e : e ? JSON.stringify(e).slice(0, 200) : `HTTP ${r.status}`);
-            }
-            data = d; lastErr = null; break;
-          } catch (err) {
-            lastErr = err;
-            if (tent < TENTATIVAS) await new Promise((ok) => setTimeout(ok, 2500 * tent));
-          }
-        }
-        if (lastErr) throw new Error(`Páginas ${start}–${fim}: ${lastErr.message}`);
-        if (Array.isArray(data.employees)) all.push(...data.employees);
-      }
 
-      // 5) Junta quem aparece em mais de um lote (por código/CPF/nome)
-      setUploadProgress("Organizando os contracheques...");
-      const byKey = {};
-      for (const emp of all) {
-        const key = (emp.employee_code || emp.cpf || emp.employee_name || "").toString().trim();
-        if (!key) { byKey[`x${Object.keys(byKey).length}`] = { ...emp, pages: [...(emp.pages || [])] }; continue; }
-        if (!byKey[key]) { byKey[key] = { ...emp, pages: [...(emp.pages || [])] }; }
-        else {
-          const ex = byKey[key];
-          const pages = [...new Set([...(ex.pages || []), ...(emp.pages || [])])].sort((a, b) => a - b);
-          if ((emp.net_salary || 0) > (ex.net_salary || 0) || ((emp.details || []).length > (ex.details || []).length)) byKey[key] = { ...emp, pages };
-          else ex.pages = pages;
-        }
-      }
-      const merged = Object.values(byKey);
 
       // 6) Casa com o cadastro e cria os contracheques.
       // Quem está no PDF mas NÃO tem cadastro: cria o cadastro na hora (sem e-mail)
@@ -764,6 +773,52 @@ function PayrollApp() {
       if (novos.length || ausentes.length) setReconcile({ periodId, storagePath, novos, ausentes });
     } catch (err) {
       setError(`Erro: ${err.message}`); setUploading(false); setUploadProgress("");
+    }
+  };
+
+  // 13º salário: o PDF de cada parcela (1 ou 2) é lido pela IA e cada colaborador
+  // é ligado ao contracheque normal dele neste mês. O e-mail leva os dois juntos.
+  const handle13Upload = async (e, parcela) => {
+    const file = e.target.files?.[0];
+    if (e.target) e.target.value = "";
+    if (!file) return;
+    if (file.type !== "application/pdf") { setError("Por favor, selecione um arquivo PDF."); return; }
+    if (!currentPeriodId || paychecks.length === 0) { setError("Suba primeiro o PDF dos contracheques do mês; o 13º é ligado a eles."); return; }
+    setUploading(true); setError(null); setImportNote("");
+    try {
+      const storagePath = `paychecks/${refYear}/13_parcela${parcela}_${Date.now()}.pdf`;
+      const { merged } = await readPayrollPdf(file, storagePath);
+      setUploadProgress("Ligando o 13º aos contracheques...");
+      const allCollabs = await supabase.select("collaborators", "", "full_name.asc");
+      const pcs = await supabase.select("paychecks", `payroll_period_id=eq.${currentPeriodId}`);
+      let ligados = 0; const semCadastro = []; const semContracheque = []; const falhas = [];
+      for (const emp of merged) {
+        try {
+          const collab = matchCollaborator(emp, allCollabs);
+          if (!collab) { semCadastro.push(emp.employee_name || "(sem nome)"); continue; }
+          const pc = pcs.find((p) => p.collaborator_id === collab.id);
+          if (!pc) { semContracheque.push(collab.full_name); continue; }
+          const pageNums = (emp.pages && emp.pages.length) ? emp.pages : [1];
+          await supabase.update("paychecks", pc.id, {
+            [`d13_${parcela}_pdf_path`]: storagePath,
+            [`d13_${parcela}_pages`]: pageNums,
+            [`d13_${parcela}_net`]: emp.net_salary ?? null,
+          });
+          ligados++;
+        } catch (err) {
+          falhas.push(`${emp.employee_name || "(sem nome)"}: ${err.message}`);
+        }
+      }
+      await loadPaychecks(currentPeriodId);
+      let note = `13º ${parcela}ª parcela: ${ligados} colaborador(es) ligado(s) ao contracheque do mês.`;
+      if (semContracheque.length) note += ` Sem contracheque neste mês (não entraram): ${semContracheque.join(", ")}.`;
+      if (semCadastro.length) note += ` Não encontrados no cadastro: ${semCadastro.join(", ")}.`;
+      if (falhas.length) setError(`${falhas.length} parcela(s) não foram salvas: ${falhas.join(" | ")}`);
+      setImportNote(note);
+    } catch (err) {
+      setError(`Erro no 13º: ${err.message}`);
+    } finally {
+      setUploading(false); setUploadProgress("");
     }
   };
 
@@ -1129,6 +1184,9 @@ function PayrollApp() {
 
   const periodLabel = currentPeriod ? `${MONTH_NAMES[currentPeriod.reference_month - 1]} ${currentPeriod.reference_year}` : `${MONTH_NAMES[refMonth - 1]} ${refYear}`;
   const pdfUrl = selectedPaycheck?.individual_pdf_path ? `https://cc.escolaamadeus.com/api/split-pdf?url=${encodeURIComponent(CONFIG.SUPABASE_URL + '/storage/v1/object/public/' + selectedPaycheck.individual_pdf_path)}&pages=${selectedPaycheck.page_numbers ? selectedPaycheck.page_numbers.join(',') : (selectedPaycheck.pdf_page_number || 1)}` : null;
+  // PDF de cada parcela do 13º (só as páginas do colaborador), quando já foi ligado
+  const pdf13Url = (n) => selectedPaycheck?.[`d13_${n}_pdf_path`] ? `https://cc.escolaamadeus.com/api/split-pdf?url=${encodeURIComponent(CONFIG.SUPABASE_URL + '/storage/v1/object/public/' + selectedPaycheck[`d13_${n}_pdf_path`])}&pages=${(selectedPaycheck[`d13_${n}_pages`] || [1]).join(',')}` : null;
+  const tem13 = !!(selectedPaycheck?.d13_1_pdf_path || selectedPaycheck?.d13_2_pdf_path);
   const details = selectedPaycheck ? getExtractedDetails(selectedPaycheck) : [];
   const earnings = details.filter((d) => d.earnings > 0);
   const deductions = details.filter((d) => d.deductions > 0);
@@ -1583,6 +1641,29 @@ function PayrollApp() {
               </div>
             )}
 
+            {paychecks.length > 0 && wizardStep >= 3 && wizardStep <= 5 && !(uploading && wizardStep <= 4) && (
+              <div style={{ padding: "12px 20px", borderBottom: "1px solid #E5E2DB" }}>
+                {uploading ? (
+                  <div style={{ padding: 14, borderRadius: 10, background: "#FFFBEB", border: "1px solid #FCD34D", textAlign: "center" }}><Spinner /><div style={{ fontSize: 12, fontWeight: 600, color: "#92400E", marginTop: 6 }}>{uploadProgress}</div></div>
+                ) : (<>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "#1B2A4A", marginBottom: 2 }}>🎁 13º salário {refYear} <span style={{ fontWeight: 500, color: "#9CA3AF" }}>(opcional)</span></div>
+                <div style={{ fontSize: 11, color: "#6B7280", marginBottom: 8 }}>Suba o PDF de cada parcela. Ele vai junto com o contracheque no e-mail.</div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {[1, 2].map((n) => {
+                    const ligados = paychecks.filter((pc) => pc[`d13_${n}_pdf_path`]).length;
+                    return (
+                      <label key={n} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", padding: "10px 6px", borderRadius: 10, border: `2px dashed ${ligados ? "#86EFAC" : "#C4B5FD"}`, background: ligados ? "#F0FDF4" : "#F5F3FF", cursor: "pointer", gap: 2 }}>
+                        <input type="file" accept=".pdf" onChange={(e) => handle13Upload(e, n)} style={{ display: "none" }} />
+                        <span style={{ fontSize: 12, fontWeight: 700, color: ligados ? "#166534" : "#5B21B6" }}>PDF {n}ª parcela</span>
+                        <span style={{ fontSize: 10, color: ligados ? "#16A34A" : "#8B5CF6" }}>{ligados ? `✓ ${ligados} ligado${ligados > 1 ? "s" : ""} · trocar` : "clique para subir"}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                </>)}
+              </div>
+            )}
+
             {paychecks.length > 0 && wizardStep === 5 && (
               <div style={{ padding: "12px 20px", borderBottom: "1px solid #E5E2DB" }}>
                 <input type="text" placeholder="Buscar colaborador..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
@@ -1766,11 +1847,27 @@ function PayrollApp() {
                       </div>
                     </div>
 
+                    {tem13 && (
+                      <div style={{ background: "#F5F3FF", borderRadius: 12, padding: "20px 24px", border: "1px solid #DDD6FE", marginBottom: 24 }}>
+                        <div style={{ fontSize: 11, fontWeight: 600, textTransform: "uppercase", letterSpacing: 1, color: "#7C3AED", marginBottom: 12 }}>13º Salário {refYear}</div>
+                        {[1, 2].map((n) => selectedPaycheck[`d13_${n}_pdf_path`] ? (
+                          <div key={n} style={{ marginBottom: 14 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", fontSize: 14, borderBottom: "1px solid #DDD6FE", marginBottom: 8 }}>
+                              <span style={{ color: "#374151", fontWeight: 600 }}>{n}ª parcela (líquido)</span>
+                              <span style={{ fontWeight: 700, fontFamily: "'JetBrains Mono', monospace", color: "#5B21B6" }}>{formatCurrency(selectedPaycheck[`d13_${n}_net`])}</span>
+                            </div>
+                            <PdfPageViewer pdfUrl={pdf13Url(n)} />
+                          </div>
+                        ) : (
+                          <div key={n} style={{ fontSize: 12, color: "#9CA3AF", padding: "4px 0" }}>{n}ª parcela: ainda não enviada</div>
+                        ))}
+                      </div>
+                    )}
                     <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderRadius: 8, background: "#F0F9FF", border: "1px solid #BAE6FD", marginBottom: 24 }}>
                       <span style={{ fontSize: 24 }}>📎</span>
                       <div>
                         <div style={{ fontSize: 13, fontWeight: 600, color: "#0369A1" }}>contracheque_{selectedCollaborator?.employee_code}_{periodLabel.replace(/ /g, "_")}.pdf</div>
-                        <div style={{ fontSize: 11, color: "#7DD3FC" }}>Página individual do contracheque</div>
+                        <div style={{ fontSize: 11, color: "#7DD3FC" }}>{tem13 ? "Contracheque + 13º salário no mesmo PDF" : "Página individual do contracheque"}</div>
                       </div>
                     </div>
 
