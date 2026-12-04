@@ -1085,6 +1085,57 @@ function PayrollApp() {
     } catch (err) { setError(`Erro: ${err.message}`); setSending(false); }
   };
 
+  // Teste do e-mail: um "funcionário teste" (inativo, para não aparecer na conferência)
+  // recebe uma cópia do contracheque escolhido, já validada, com o e-mail da escola.
+  // Mandando o envio só com ele validado, chega 1 e-mail para conferir antes de mandar para todos.
+  const TEST_NAME = "TESTE (não é funcionário)";
+  const TEST_EMAIL = "escolamadeus@uol.com.br";
+  const isTestPaycheck = (pc) => findCollab(pc)?.full_name === TEST_NAME;
+  const createTestPaycheck = async () => {
+    if (!selectedPaycheck || !currentPeriodId) return;
+    setError(null);
+    try {
+      const model = selectedPaycheck;
+      let testC = (await supabase.select("collaborators", `full_name=eq.${encodeURIComponent(TEST_NAME)}`))[0];
+      if (!testC) testC = (await supabase.insert("collaborators", { full_name: TEST_NAME, email: TEST_EMAIL, role: "Teste do e-mail", is_active: false }))[0];
+      else if (testC.email !== TEST_EMAIL) await supabase.update("collaborators", testC.id, { email: TEST_EMAIL });
+      const old = paychecks.filter((p) => p.collaborator_id === testC.id);
+      for (const p of old) await deleteTestPaycheck(p.id, false);
+      const created = (await supabase.insert("paychecks", {
+        payroll_period_id: currentPeriodId,
+        collaborator_id: testC.id,
+        extracted_gross_value: model.extracted_gross_value,
+        extracted_deductions: model.extracted_deductions,
+        extracted_net_value: model.extracted_net_value,
+        final_value: model.final_value,
+        ai_confidence_score: model.ai_confidence_score,
+        individual_pdf_path: model.individual_pdf_path,
+        pdf_page_number: model.pdf_page_number,
+        page_numbers: model.page_numbers,
+        ai_extracted_data: model.ai_extracted_data,
+        d13_1_pdf_path: model.d13_1_pdf_path, d13_1_pages: model.d13_1_pages, d13_1_net: model.d13_1_net,
+        d13_2_pdf_path: model.d13_2_pdf_path, d13_2_pages: model.d13_2_pages, d13_2_net: model.d13_2_net,
+        status: "reviewed",
+      }))[0];
+      for (const a of (adjustments[model.id] || [])) {
+        await supabase.insert("adjustments", { paycheck_id: created.id, type: a.type, description: a.description, value: a.value, category: a.category });
+      }
+      await loadAllCollaborators(); await loadPaychecks(currentPeriodId);
+      setSelectedPaycheckId(created.id);
+      const outros = paychecks.filter((p) => ["reviewed", "approved"].includes(p.status) && p.collaborator_id !== testC.id).length;
+      setImportNote(`Teste criado para ${TEST_EMAIL}, copiando o contracheque de ${findCollab(model)?.full_name || "—"}. ` +
+        (outros ? `Atenção: ${outros} outro(s) já estão validados e iriam junto no envio. Volte-os para pendente antes de enviar o teste.` : "Agora vá em Enviar: vai sair só 1 e-mail, o do teste."));
+    } catch (err) { setError(`Erro ao criar o teste: ${err.message}`); }
+  };
+  const deleteTestPaycheck = async (id, reload = true) => {
+    try {
+      await supabase.deleteWhere("adjustments", `paycheck_id=eq.${id}`);
+      await supabase.deleteWhere("email_logs", `paycheck_id=eq.${id}`).catch(() => {});
+      await supabase.delete("paychecks", id);
+      if (reload) { setSelectedPaycheckId(null); await loadPaychecks(currentPeriodId); setImportNote("Teste apagado."); }
+    } catch (err) { setError(`Erro ao apagar o teste: ${err.message}`); }
+  };
+
   // Open preset preview for editing before applying
   const openPresetPreview = () => {
     if (!selectedPaycheck) return;
@@ -1876,6 +1927,17 @@ function PayrollApp() {
                       <p style={{ margin: "4px 0 0" }}>Em caso de dúvidas, entre em contato com o RH.</p>
                     </div>
                   </div>
+                </div>
+
+                {/* TESTE DO E-MAIL */}
+                <div style={{ marginTop: 16, padding: "12px 16px", borderRadius: 10, background: "#FFFBEB", border: "1px dashed #F59E0B", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                  {isTestPaycheck(selectedPaycheck) ? (<>
+                    <span style={{ fontSize: 12, color: "#92400E" }}>🧪 Este é o <b>teste</b>: vai para {TEST_EMAIL}. Depois de conferir o e-mail, pode apagar.</span>
+                    <button onClick={() => deleteTestPaycheck(selectedPaycheck.id)} style={{ padding: "7px 12px", borderRadius: 8, background: "#fff", color: "#B91C1C", border: "1px solid #FCA5A5", cursor: "pointer", fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }}>Apagar teste</button>
+                  </>) : (<>
+                    <span style={{ fontSize: 12, color: "#92400E" }}>🧪 Quer ver como o e-mail chega? Crie um teste com este contracheque, enviado para {TEST_EMAIL}.</span>
+                    <button onClick={createTestPaycheck} style={{ padding: "7px 12px", borderRadius: 8, background: "#F59E0B", color: "#fff", border: "none", cursor: "pointer", fontSize: 12, fontWeight: 700, whiteSpace: "nowrap" }}>Criar teste</button>
+                  </>)}
                 </div>
 
                 {/* ACTIONS */}
